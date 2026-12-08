@@ -1,7 +1,9 @@
 package note
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -24,6 +26,7 @@ type Repository interface {
 	UpdateNote(ctx context.Context, n note.Note) (note.Note, error)
 	DeleteNote(ctx context.Context, id int64) error
 	ListNoteAttachments(ctx context.Context, noteID int64) ([]note.Attachment, error)
+	ListAllNoteSlugs(ctx context.Context) ([]string, error)
 }
 
 // AttachmentFinder looks up which files a user has actually uploaded —
@@ -79,11 +82,13 @@ func NewService(repo Repository, authors AuthorFinder, attachments AttachmentFin
 // e.g. fixing a typo from the website, which knows nothing about
 // attachments. Links the markdown no longer embeds are dropped.
 //
-// Any embedded image that can't be resolved — never supplied, or supplied
-// with a hash this user never uploaded — fails the whole call with a
-// *note.MissingAttachmentsError naming every such file, rather than
-// publishing the note with a broken or text-only image.
-func (s *Service) parse(ctx context.Context, authorUserID int64, markdownSource string, supplied, previous []note.Attachment) (markdown.Node, []note.Attachment, error) {
+// When strict, any embedded image that can't be resolved — never
+// supplied, or supplied with a hash this user never uploaded — fails the
+// whole call with a *note.MissingAttachmentsError naming every such file,
+// rather than publishing the note with a broken or text-only image. When
+// not strict (Reparse), such an image just stays its original text, as it
+// was before image support existed.
+func (s *Service) parse(ctx context.Context, authorUserID int64, markdownSource string, supplied, previous []note.Attachment, strict bool) (markdown.Node, []note.Attachment, error) {
 	source := []byte(markdownSource)
 	refs := markdown.ImageRefs(source)
 	if len(refs) == 0 {
@@ -123,7 +128,7 @@ func (s *Service) parse(ctx context.Context, authorUserID int64, markdownSource 
 		images[ref] = a.URL
 		links = append(links, note.Attachment{Filename: ref, SHA256: a.SHA256})
 	}
-	if len(missing) > 0 {
+	if strict && len(missing) > 0 {
 		return markdown.Node{}, nil, &note.MissingAttachmentsError{Filenames: missing}
 	}
 
@@ -175,7 +180,7 @@ func (s *Service) Publish(ctx context.Context, authorUserID int64, title, markdo
 		return note.Note{}, fmt.Errorf("get author: %w", err)
 	}
 
-	tree, links, err := s.parse(ctx, authorUserID, markdownSource, attachments, nil)
+	tree, links, err := s.parse(ctx, authorUserID, markdownSource, attachments, nil, true)
 	if err != nil {
 		return note.Note{}, err
 	}
@@ -256,7 +261,7 @@ func (s *Service) Update(ctx context.Context, authorUserID int64, currentSlug, t
 	if err != nil {
 		return note.Note{}, err
 	}
-	tree, links, err := s.parse(ctx, authorUserID, markdownSource, attachments, previous)
+	tree, links, err := s.parse(ctx, authorUserID, markdownSource, attachments, previous, true)
 	if err != nil {
 		return note.Note{}, err
 	}
@@ -300,6 +305,80 @@ func (s *Service) Update(ctx context.Context, authorUserID int64, currentSlug, t
 	}
 
 	return updated, nil
+}
+
+// ListAllSlugs returns every note's slug — for maintenance jobs like
+// cmd/reparse that have to visit every note, not for serving requests.
+func (s *Service) ListAllSlugs(ctx context.Context) ([]string, error) {
+	return s.repo.ListAllNoteSlugs(ctx)
+}
+
+// Reparse regenerates a stored note's parsed tree from its raw markdown
+// with the current parser, reporting whether anything changed. Nothing is
+// written unless apply is set.
+//
+// parsed_tree is a cache computed at publish time (see CLAUDE.md), so
+// every parser change leaves already-published notes rendering the old
+// way until they're republished; this is the fix, run over every note by
+// cmd/reparse. Images resolve the way they did when the note was last
+// written (its stored attachment links). An image with no link stays its
+// original text instead of failing, since such a note was published
+// before it could have had one.
+//
+// The excerpt is regenerated only if it was derived in the first place
+// (it still equals what ExcerptFrom gives for the stored tree); one the
+// author typed in is kept. Title, slug, tags and published_at are never
+// touched.
+func (s *Service) Reparse(ctx context.Context, slug string, apply bool) (bool, error) {
+	existing, err := s.repo.GetNoteBySlug(ctx, slug)
+	if err != nil {
+		return false, err
+	}
+	previous, err := s.repo.ListNoteAttachments(ctx, existing.ID)
+	if err != nil {
+		return false, err
+	}
+	tree, links, err := s.parse(ctx, existing.AuthorUserID, existing.RawMarkdown, nil, previous, false)
+	if err != nil {
+		return false, err
+	}
+
+	excerpt := existing.Excerpt
+	if excerpt == note.ExcerptFrom(existing.ParsedTree) {
+		excerpt = note.ExcerptFrom(tree)
+	}
+
+	// Compared as JSON, since that's what's stored and served: two trees
+	// that serialize the same are the same to every reader.
+	oldJSON, err := json.Marshal(existing.ParsedTree)
+	if err != nil {
+		return false, err
+	}
+	newJSON, err := json.Marshal(tree)
+	if err != nil {
+		return false, err
+	}
+	if bytes.Equal(oldJSON, newJSON) && excerpt == existing.Excerpt {
+		return false, nil
+	}
+	if !apply {
+		return true, nil
+	}
+
+	n := existing
+	n.ParsedTree = tree
+	n.Excerpt = excerpt
+	n.Attachments = links
+	updated, err := s.repo.UpdateNote(ctx, n)
+	if err != nil {
+		return false, err
+	}
+	if s.onNoteIndexed != nil {
+		if err := s.onNoteIndexed(ctx, updated); err != nil {
+			log.Printf("note: index note %d: %v", updated.ID, err)
+		}
+	}
+	return true, nil
 }
 
 // Delete removes a note outright — no soft-delete flag (see CLAUDE.md's

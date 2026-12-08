@@ -148,6 +148,20 @@ func insertNoteAttachments(ctx context.Context, tx pgx.Tx, noteID, userID int64,
 	return nil
 }
 
+// ListAllNoteSlugs returns every note's slug, oldest first. Unbounded, so
+// only for maintenance jobs (cmd/reparse), never a request path.
+func (s *Store) ListAllNoteSlugs(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, "select slug from digitalgarden.digitalgarden_note order by note_id")
+	if err != nil {
+		return nil, fmt.Errorf("list note slugs: %w", err)
+	}
+	slugs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("list note slugs: %w", err)
+	}
+	return slugs, nil
+}
+
 // ListNoteAttachments returns the attachment links last written for a
 // note — what each image it embeds resolved to.
 func (s *Store) ListNoteAttachments(ctx context.Context, noteID int64) ([]note.Attachment, error) {

@@ -55,6 +55,12 @@ func (m *mockRepository) ListNoteAttachments(ctx context.Context, noteID int64) 
 	return res, args.Error(1)
 }
 
+func (m *mockRepository) ListAllNoteSlugs(ctx context.Context) ([]string, error) {
+	args := m.Called(ctx)
+	res, _ := args.Get(0).([]string)
+	return res, args.Error(1)
+}
+
 // mockAttachmentFinder implements AttachmentFinder.
 type mockAttachmentFinder struct {
 	mock.Mock
@@ -408,4 +414,90 @@ func TestUpdate_FallsBackToPreviousAttachments(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"https://cdn.example/old-a", "https://cdn.example/new-b"}, imagesIn(stored.ParsedTree))
 	assert.Equal(t, []note.Attachment{{Filename: "a.png", SHA256: "old-a"}, {Filename: "b.jpg", SHA256: "new-b"}}, stored.Attachments)
+}
+
+// Reparse -------------------------------------------------------------------
+
+// storedNote is a note as it was published by an older parser: here, one
+// that dropped the line break between "one" and "two".
+func storedNote(excerpt string) note.Note {
+	return note.Note{
+		ID: 42, Slug: "old", AuthorUserID: 7, Title: "Old",
+		RawMarkdown: "line one\nline two\n\n![[a.png]]\n",
+		ParsedTree: markdown.Node{Type: "root", Children: []markdown.Node{
+			{Type: "paragraph", Children: []markdown.Node{{Type: "text", Text: "line one"}, {Type: "text", Text: "line two"}}},
+			{Type: "paragraph", Children: []markdown.Node{{Type: "text", Text: "![[a.png]]"}}},
+		}},
+		Excerpt: excerpt,
+	}
+}
+
+func TestReparse_RegeneratesTreeAndDerivedExcerpt(t *testing.T) {
+	svc, repo, finder := newImageTestService()
+	repo.On("GetNoteBySlug", mock.Anything, "old").Return(storedNote("line oneline two"), nil)
+	repo.On("ListNoteAttachments", mock.Anything, int64(42)).Return([]note.Attachment{{Filename: "a.png", SHA256: "ha"}}, nil)
+	finder.On("Find", mock.Anything, int64(7), []string{"ha"}).Return(uploaded("ha"), nil)
+
+	var stored note.Note
+	repo.On("UpdateNote", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		stored = args.Get(1).(note.Note)
+	}).Return(note.Note{ID: 42}, nil)
+
+	changed, err := svc.Reparse(context.Background(), "old", true)
+
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, "line one line two", stored.Excerpt)
+	assert.Equal(t, []string{"https://cdn.example/ha"}, imagesIn(stored.ParsedTree))
+	assert.Equal(t, []note.Attachment{{Filename: "a.png", SHA256: "ha"}}, stored.Attachments)
+	assert.Equal(t, "Old", stored.Title)
+}
+
+func TestReparse_KeepsTypedExcerptAndUnlinkedImageAsText(t *testing.T) {
+	svc, repo, finder := newImageTestService()
+	repo.On("GetNoteBySlug", mock.Anything, "old").Return(storedNote("My own summary"), nil)
+	// Published before image support: no links, so the image can't
+	// resolve — that must not fail the reparse.
+	repo.On("ListNoteAttachments", mock.Anything, int64(42)).Return(nil, nil)
+	finder.On("Find", mock.Anything, int64(7), []string(nil)).Return(uploaded(), nil)
+
+	var stored note.Note
+	repo.On("UpdateNote", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		stored = args.Get(1).(note.Note)
+	}).Return(note.Note{ID: 42}, nil)
+
+	changed, err := svc.Reparse(context.Background(), "old", true)
+
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, "My own summary", stored.Excerpt)
+	assert.Empty(t, imagesIn(stored.ParsedTree))
+	assert.Equal(t, "![[a.png]]", stored.ParsedTree.Children[1].Children[0].Text)
+}
+
+func TestReparse_DryRunWritesNothing(t *testing.T) {
+	svc, repo, finder := newImageTestService()
+	repo.On("GetNoteBySlug", mock.Anything, "old").Return(storedNote("x"), nil)
+	repo.On("ListNoteAttachments", mock.Anything, int64(42)).Return(nil, nil)
+	finder.On("Find", mock.Anything, mock.Anything, mock.Anything).Return(uploaded(), nil)
+
+	changed, err := svc.Reparse(context.Background(), "old", false)
+
+	require.NoError(t, err)
+	assert.True(t, changed)
+	repo.AssertNotCalled(t, "UpdateNote", mock.Anything, mock.Anything)
+}
+
+func TestReparse_UnchangedNoteIsNotWritten(t *testing.T) {
+	svc, repo, _ := newImageTestService()
+	md := "just one line\n"
+	tree := markdown.Parse([]byte(md))
+	repo.On("GetNoteBySlug", mock.Anything, "same").Return(note.Note{ID: 1, Slug: "same", RawMarkdown: md, ParsedTree: tree, Excerpt: note.ExcerptFrom(tree)}, nil)
+	repo.On("ListNoteAttachments", mock.Anything, int64(1)).Return(nil, nil)
+
+	changed, err := svc.Reparse(context.Background(), "same", true)
+
+	require.NoError(t, err)
+	assert.False(t, changed)
+	repo.AssertNotCalled(t, "UpdateNote", mock.Anything, mock.Anything)
 }
