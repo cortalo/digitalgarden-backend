@@ -58,6 +58,7 @@ func main() {
 	authService := authservice.NewService(googleVerifier, userService, tokenIssuer)
 	authHandler := authhandler.NewHandler(authService)
 	r.POST("/api/auth/google", authHandler.Login)
+	r.GET("/api/auth/me", authhandler.RequireAuth(tokenIssuer), authhandler.Me)
 
 	storage := supabasestorage.New(cfg.SupabaseURL, cfg.SupabaseServiceKey)
 	attachmentService := attachmentservice.NewService(storage, db)

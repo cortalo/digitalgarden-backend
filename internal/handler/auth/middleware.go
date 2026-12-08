@@ -19,10 +19,6 @@ type TokenVerifier interface {
 // stores the user ID in the gin context for downstream handlers to read
 // via UserID. Requests without a valid token are aborted with 401 before
 // reaching the route handler.
-//
-// No route uses this yet — publish (the next feature) will be the first.
-// It's added now, alongside login, because it's the other half of the
-// same auth package and has no meaningful dependency on publish existing.
 func RequireAuth(verifier TokenVerifier) gin.HandlerFunc {
 	const prefix = "Bearer "
 

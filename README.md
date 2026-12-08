@@ -59,6 +59,8 @@ specific bugs/formats it handles.
   each embedded file name resolves to. A note embedding an image that
   wasn't supplied is rejected with the missing file names, never
   published with a broken image
+- A command-line publish script (`cmd/publish`) that does the whole
+  image dance for a note in an Obsidian vault — see below
 - Public feed (`GET /api/notes`) and single-note read (`GET
   /api/notes/:slug`), plus a raw-markdown download endpoint
 - Edit and delete your own notes (author-gated; a straight update/delete,
@@ -101,6 +103,7 @@ Nothing in this stack requires a paid tier at the project's current scale.
 | PUT | `/api/notes/:slug` | required, author-only | Edit a note; images not re-sent in `attachments` keep what they resolved to before |
 | DELETE | `/api/notes/:slug` | required, author-only | Delete a note |
 | POST | `/api/attachments` | required | Upload one image (multipart field `file`, png/jpeg/gif/webp, ≤4MB) to Supabase Storage; returns its `sha256` and public `url` |
+| GET | `/api/auth/me` | required | The token's `user_id` (lets the frontend check who is asking to refresh a cached page) |
 
 ## Local development
 
@@ -118,3 +121,31 @@ go build ./...
 go vet ./...
 go test ./...
 ```
+
+## Publishing a note with images: `cmd/publish`
+
+The website's upload form sends only the markdown, so it can't publish a
+note that embeds local images (the browser can't see the vault around the
+file). The publish script can:
+
+```sh
+go run ./cmd/publish [-title T] [-slug S] [-excerpt E] [-dry-run] path/to/Note.md
+```
+
+It finds every image the note embeds (`![[x.png]]`, `![[x.png|300]]`,
+`![alt](x.png)`), looks each one up anywhere in the vault (the folder
+holding `.obsidian`; a name found twice must have a copy next to the note,
+otherwise it stops rather than guess), uploads them one per request, then
+publishes — or updates, keeping the note's tags, if you already published
+that slug — and finally asks the frontend to drop its cached copy of the
+page. Title defaults to the file name, slug to the title slugified.
+
+Auth: the token is the backend JWT the website holds once you're signed
+in — copy `backendToken` from `<site>/api/auth/session` into
+`GARDEN_TOKEN` or `~/.config/garden/token` (it expires after 7 days).
+`GARDEN_API` / `GARDEN_SITE` (or `-api` / `-site`) point it at a local
+backend/frontend instead of production.
+
+The page refresh needs a matching frontend route
+(`POST <site>/api/notes/:slug/revalidate`); if it fails the note is still
+published, and the author's Refresh button on the page does the same.

@@ -53,3 +53,18 @@ func (h *Handler) Login(c *gin.Context) {
 
 	c.JSON(http.StatusOK, loginResponse{Token: token})
 }
+
+// Me handles GET /api/auth/me, behind RequireAuth: it reports which user
+// the bearer token belongs to. RequireAuth has already verified the
+// token's signature and expiry, so this is the answer to "is this token
+// valid, and whose is it?" for a caller that can't verify it itself —
+// the frontend, which doesn't hold the JWT secret, uses it to check that
+// a cache-refresh request really comes from the note's author.
+func Me(c *gin.Context) {
+	userID, ok := UserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"user_id": userID})
+}
