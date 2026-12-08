@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path"
 	"strings"
 
+	"github.com/Cortalo/digitalgarden-backend/internal/domain/attachment"
 	"github.com/Cortalo/digitalgarden-backend/internal/domain/note"
 	"github.com/Cortalo/digitalgarden-backend/internal/markdown"
 	userservice "github.com/Cortalo/digitalgarden-backend/internal/service/user"
@@ -21,6 +23,14 @@ type Repository interface {
 	CreateNote(ctx context.Context, n note.Note) (note.Note, error)
 	UpdateNote(ctx context.Context, n note.Note) (note.Note, error)
 	DeleteNote(ctx context.Context, id int64) error
+	ListNoteAttachments(ctx context.Context, noteID int64) ([]note.Attachment, error)
+}
+
+// AttachmentFinder looks up which files a user has actually uploaded —
+// the check that a note's embedded images point at real objects before
+// it's published. *attachmentservice.Service satisfies this implicitly.
+type AttachmentFinder interface {
+	Find(ctx context.Context, userID int64, sha256s []string) (map[string]attachment.Attachment, error)
 }
 
 // AuthorFinder resolves the display name to snapshot onto a note at
@@ -39,9 +49,10 @@ type Searcher interface {
 }
 
 type Service struct {
-	repo    Repository
-	authors AuthorFinder
-	search  Searcher
+	repo        Repository
+	authors     AuthorFinder
+	attachments AttachmentFinder
+	search      Searcher
 
 	// onNoteIndexed and onNoteDeleted are optional side effects fired
 	// after a successful write — kept in sync from Publish/Update/Delete,
@@ -53,8 +64,70 @@ type Service struct {
 	onNoteDeleted func(ctx context.Context, id int64) error
 }
 
-func NewService(repo Repository, authors AuthorFinder, search Searcher, onNoteIndexed func(ctx context.Context, n note.Note) error, onNoteDeleted func(ctx context.Context, id int64) error) *Service {
-	return &Service{repo: repo, authors: authors, search: search, onNoteIndexed: onNoteIndexed, onNoteDeleted: onNoteDeleted}
+func NewService(repo Repository, authors AuthorFinder, attachments AttachmentFinder, search Searcher, onNoteIndexed func(ctx context.Context, n note.Note) error, onNoteDeleted func(ctx context.Context, id int64) error) *Service {
+	return &Service{repo: repo, authors: authors, attachments: attachments, search: search, onNoteIndexed: onNoteIndexed, onNoteDeleted: onNoteDeleted}
+}
+
+// parse turns markdownSource into its tree with every embedded local image
+// resolved to its uploaded file's URL, and returns the attachment links
+// that resolution used, to be stored alongside the note.
+//
+// supplied is what the caller sent, by file name; previous is what the
+// note's images resolved to last time (nil for a new note). A supplied
+// link wins over a previous one for the same file name. Falling back to
+// previous is what lets a note be edited without re-sending its images —
+// e.g. fixing a typo from the website, which knows nothing about
+// attachments. Links the markdown no longer embeds are dropped.
+//
+// Any embedded image that can't be resolved — never supplied, or supplied
+// with a hash this user never uploaded — fails the whole call with a
+// *note.MissingAttachmentsError naming every such file, rather than
+// publishing the note with a broken or text-only image.
+func (s *Service) parse(ctx context.Context, authorUserID int64, markdownSource string, supplied, previous []note.Attachment) (markdown.Node, []note.Attachment, error) {
+	source := []byte(markdownSource)
+	refs := markdown.ImageRefs(source)
+	if len(refs) == 0 {
+		return markdown.Parse(source), nil, nil
+	}
+
+	byName := map[string]string{}
+	for _, a := range previous {
+		byName[a.Filename] = a.SHA256
+	}
+	for _, a := range supplied {
+		// The markdown refers to images by file name alone (see
+		// markdown.ImageRefs), so a caller's vault path is dropped too.
+		byName[path.Base(a.Filename)] = a.SHA256
+	}
+
+	var hashes []string
+	for _, ref := range refs {
+		if h, ok := byName[ref]; ok {
+			hashes = append(hashes, h)
+		}
+	}
+	uploaded, err := s.attachments.Find(ctx, authorUserID, hashes)
+	if err != nil {
+		return markdown.Node{}, nil, fmt.Errorf("find attachments: %w", err)
+	}
+
+	images := map[string]string{}
+	var links []note.Attachment
+	var missing []string
+	for _, ref := range refs {
+		a, ok := uploaded[byName[ref]]
+		if !ok {
+			missing = append(missing, ref)
+			continue
+		}
+		images[ref] = a.URL
+		links = append(links, note.Attachment{Filename: ref, SHA256: a.SHA256})
+	}
+	if len(missing) > 0 {
+		return markdown.Node{}, nil, &note.MissingAttachmentsError{Filenames: missing}
+	}
+
+	return markdown.ParseWithImages(source, images), links, nil
 }
 
 // Get returns a single published note by slug.
@@ -85,8 +158,9 @@ func (s *Service) List(ctx context.Context, limit int32) ([]note.Note, error) {
 const maxSlugAttempts = 20
 
 // Publish parses markdownSource into a tree, snapshots the author's
-// current display name, and stores the result. v1 scope is text-only —
-// no attachment handling (see CLAUDE.md's Upload scope).
+// current display name, and stores the result. Each local image the
+// markdown embeds must be covered by attachments (file name -> uploaded
+// file's hash) — see parse.
 //
 // slugOverride and excerptOverride are the caller's (optional) explicit
 // choices — an empty string means "derive it" for each independently:
@@ -95,13 +169,16 @@ const maxSlugAttempts = 20
 // client input to already be URL-safe) and still goes through the same
 // collision-retry loop as a derived slug — a user-chosen slug that
 // collides gets the same "-2" suffix treatment, not a hard error.
-func (s *Service) Publish(ctx context.Context, authorUserID int64, title, markdownSource, slugOverride, excerptOverride string, tags []string) (note.Note, error) {
+func (s *Service) Publish(ctx context.Context, authorUserID int64, title, markdownSource, slugOverride, excerptOverride string, tags []string, attachments []note.Attachment) (note.Note, error) {
 	author, err := s.authors.Get(ctx, authorUserID)
 	if err != nil {
 		return note.Note{}, fmt.Errorf("get author: %w", err)
 	}
 
-	tree := markdown.Parse([]byte(markdownSource))
+	tree, links, err := s.parse(ctx, authorUserID, markdownSource, attachments, nil)
+	if err != nil {
+		return note.Note{}, err
+	}
 	if tags == nil {
 		tags = []string{}
 	}
@@ -119,6 +196,7 @@ func (s *Service) Publish(ctx context.Context, authorUserID int64, title, markdo
 		ParsedTree:   tree,
 		Excerpt:      excerpt,
 		Tags:         tags,
+		Attachments:  links,
 	}
 
 	base := note.Slugify(title)
@@ -161,7 +239,11 @@ func (s *Service) Publish(ctx context.Context, authorUserID int64, title, markdo
 // suffix: this slug is an explicit caller choice, not an auto-derived
 // one, so silently renaming it out from under the caller would be
 // surprising.
-func (s *Service) Update(ctx context.Context, authorUserID int64, currentSlug, title, markdownSource, slugOverride, excerptOverride string, tags []string) (note.Note, error) {
+//
+// attachments covers the markdown's embedded local images the same way as
+// in Publish, except that an image omitted from it keeps resolving to
+// whatever it resolved to before (see parse).
+func (s *Service) Update(ctx context.Context, authorUserID int64, currentSlug, title, markdownSource, slugOverride, excerptOverride string, tags []string, attachments []note.Attachment) (note.Note, error) {
 	existing, err := s.repo.GetNoteBySlug(ctx, currentSlug)
 	if err != nil {
 		return note.Note{}, err
@@ -170,7 +252,14 @@ func (s *Service) Update(ctx context.Context, authorUserID int64, currentSlug, t
 		return note.Note{}, note.ErrForbidden
 	}
 
-	tree := markdown.Parse([]byte(markdownSource))
+	previous, err := s.repo.ListNoteAttachments(ctx, existing.ID)
+	if err != nil {
+		return note.Note{}, err
+	}
+	tree, links, err := s.parse(ctx, authorUserID, markdownSource, attachments, previous)
+	if err != nil {
+		return note.Note{}, err
+	}
 	if tags == nil {
 		tags = []string{}
 	}
@@ -196,6 +285,7 @@ func (s *Service) Update(ctx context.Context, authorUserID int64, currentSlug, t
 		Excerpt:      excerpt,
 		Tags:         tags,
 		PublishedAt:  existing.PublishedAt,
+		Attachments:  links,
 	}
 
 	updated, err := s.repo.UpdateNote(ctx, n)

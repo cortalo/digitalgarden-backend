@@ -15,6 +15,7 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/text"
+	"go.abhg.dev/goldmark/wikilink"
 )
 
 // parser adds the mathjax extension to goldmark's parser so that Obsidian/
@@ -25,7 +26,12 @@ import (
 // Go's job stops at extracting a node's structured data (here, the raw
 // LaTeX source) and tagging its type. Turning that into rendered math is a
 // frontend job (KaTeX/MathJax), same as Excalidraw/Tikz/Mermaid.
-var parser = goldmark.New(goldmark.WithExtensions(mathjax.MathJax)).Parser()
+//
+// The wikilink extension parses Obsidian's `[[target]]` / `![[target]]`
+// syntax into its own node kind; its renderer half is unused for the same
+// reason. Without it, `![[x.png]]` reaches convert as a run of plain text
+// nodes and an embedded image can never be told apart from prose.
+var parser = goldmark.New(goldmark.WithExtensions(mathjax.MathJax, &wikilink.Extender{})).Parser()
 
 // Node is our own tree shape, distinct from goldmark's internal AST.
 // goldmark's ast.Node is walked once, in convert, and turned into this
@@ -38,17 +44,73 @@ type Node struct {
 	Lang     string `json:"lang,omitempty"`
 	Href     string `json:"href,omitempty"`
 	Ordered  bool   `json:"ordered,omitempty"`
+	Src      string `json:"src,omitempty"`
+	Alt      string `json:"alt,omitempty"`
+	Width    int    `json:"width,omitempty"`
 	Children []Node `json:"children,omitempty"`
+
+	// imageRef and imageRaw exist only between convert and resolveImages,
+	// on an "image" node that embeds a local file: imageRef is the file
+	// name it has to be resolved by, imageRaw the original syntax it falls
+	// back to if it can't be. Unexported, so never part of the JSON.
+	imageRef string
+	imageRaw string
 }
 
 // Parse converts raw markdown source into a Node tree rooted at a
 // "root" node. source itself is never mutated or returned — preprocess
 // works against its own copy, so a caller storing the original alongside
 // the parsed tree (e.g. as raw_markdown) is unaffected by it.
+//
+// Parse resolves no local images: every embed of a local file falls back
+// to its original syntax as plain text. Use ParseWithImages to resolve them.
 func Parse(source []byte) Node {
+	return ParseWithImages(source, nil)
+}
+
+// ParseWithImages is Parse, plus resolving each embedded local image to a
+// URL: images maps a file name (as ImageRefs reports it) to the URL the
+// "image" node's Src should point at. An embed whose file name isn't in
+// images falls back to its original syntax as plain text, so it stays
+// visible instead of becoming a broken image or vanishing; callers that
+// must not publish such a note check ImageRefs against images first.
+func ParseWithImages(source []byte, images map[string]string) Node {
+	tree := build(source)
+	resolveImages(&tree, images)
+	return tree
+}
+
+// ImageRefs returns the file names of every local image source embeds, in
+// order of first appearance, without duplicates — exactly the names
+// ParseWithImages will look up in its images map. External images
+// (http/https URLs) aren't included: they need no upload.
+//
+// Images inside a callout's body aren't found, since a callout body is
+// kept as opaque text (see parseCallout).
+func ImageRefs(source []byte) []string {
+	tree := build(source)
+	var refs []string
+	seen := map[string]bool{}
+	walk(tree, func(n Node) {
+		if n.imageRef != "" && !seen[n.imageRef] {
+			seen[n.imageRef] = true
+			refs = append(refs, n.imageRef)
+		}
+	})
+	return refs
+}
+
+func build(source []byte) Node {
 	source = preprocess(source)
 	doc := parser.Parse(text.NewReader(source))
 	return convert(doc, source)
+}
+
+func walk(n Node, visit func(Node)) {
+	visit(n)
+	for _, c := range n.Children {
+		walk(c, visit)
+	}
 }
 
 // convert walks a single goldmark AST node (and its children) into our
@@ -98,6 +160,10 @@ func convert(n ast.Node, source []byte) Node {
 		al := n.(*ast.AutoLink)
 		url := string(al.URL(source))
 		return Node{Type: "link", Href: url, Children: []Node{{Type: "text", Text: string(al.Label(source))}}}
+	case ast.KindImage:
+		return imageNode(n.(*ast.Image), source)
+	case wikilink.Kind:
+		return wikilinkNode(n.(*wikilink.Node), source)
 	case mathjax.KindInlineMath:
 		return Node{Type: "inlineMath", Text: inlineText(n, source)}
 	case mathjax.KindMathBlock:

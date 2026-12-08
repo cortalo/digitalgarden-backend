@@ -88,7 +88,16 @@ func (s *Store) CreateNote(ctx context.Context, n note.Note) (note.Note, error) 
 		return note.Note{}, fmt.Errorf("marshal parsed_tree: %w", err)
 	}
 
-	rows, err := s.pool.Query(ctx,
+	// The note row and its attachment links are written together or not
+	// at all: a note whose parsed_tree points at images with no recorded
+	// mapping couldn't be regenerated or edited later.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return note.Note{}, fmt.Errorf("write note: begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx,
 		"insert into digitalgarden.digitalgarden_note "+
 			"(title, slug, author_user_id, author_name, raw_markdown, parsed_tree, excerpt, tags) "+
 			"values ($1, $2, $3, $4, $5, $6, $7, $8) returning "+noteColumns,
@@ -109,7 +118,56 @@ func (s *Store) CreateNote(ctx context.Context, n note.Note) (note.Note, error) 
 		return note.Note{}, wrapNoteWriteErr(err)
 	}
 
-	return row.toDomain()
+	if err := insertNoteAttachments(ctx, tx, row.ID, row.AuthorUserID, n.Attachments); err != nil {
+		return note.Note{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return note.Note{}, fmt.Errorf("write note: commit: %w", err)
+	}
+
+	created, err := row.toDomain()
+	if err != nil {
+		return note.Note{}, err
+	}
+	created.Attachments = n.Attachments
+	return created, nil
+}
+
+// insertNoteAttachments writes a note's attachment links. One insert per
+// link: a note embeds a handful of images at most, not enough to be worth
+// a batched statement.
+func insertNoteAttachments(ctx context.Context, tx pgx.Tx, noteID, userID int64, links []note.Attachment) error {
+	for _, a := range links {
+		if _, err := tx.Exec(ctx,
+			"insert into digitalgarden.digitalgarden_note_attachment (note_id, filename, user_id, sha256) values ($1, $2, $3, $4)",
+			noteID, a.Filename, userID, a.SHA256,
+		); err != nil {
+			return fmt.Errorf("write note attachment %q: %w", a.Filename, err)
+		}
+	}
+	return nil
+}
+
+// ListNoteAttachments returns the attachment links last written for a
+// note — what each image it embeds resolved to.
+func (s *Store) ListNoteAttachments(ctx context.Context, noteID int64) ([]note.Attachment, error) {
+	rows, err := s.pool.Query(ctx,
+		"select filename, sha256 from digitalgarden.digitalgarden_note_attachment where note_id = $1 order by filename",
+		noteID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list note attachments: %w", err)
+	}
+
+	links, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (note.Attachment, error) {
+		var a note.Attachment
+		err := row.Scan(&a.Filename, &a.SHA256)
+		return a, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list note attachments: %w", err)
+	}
+	return links, nil
 }
 
 // wrapNoteWriteErr maps a slug unique-constraint violation to
@@ -179,7 +237,15 @@ func (s *Store) UpdateNote(ctx context.Context, n note.Note) (note.Note, error) 
 		return note.Note{}, fmt.Errorf("marshal parsed_tree: %w", err)
 	}
 
-	rows, err := s.pool.Query(ctx,
+	// Same all-or-nothing reasoning as CreateNote. The links are a full
+	// replace, like the rest of the row.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return note.Note{}, fmt.Errorf("write note: begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx,
 		"update digitalgarden.digitalgarden_note set "+
 			"title = $1, slug = $2, raw_markdown = $3, parsed_tree = $4, excerpt = $5, tags = $6 "+
 			"where note_id = $7 returning "+noteColumns,
@@ -199,7 +265,24 @@ func (s *Store) UpdateNote(ctx context.Context, n note.Note) (note.Note, error) 
 		return note.Note{}, wrapNoteWriteErr(err)
 	}
 
-	return row.toDomain()
+	if _, err := tx.Exec(ctx,
+		"delete from digitalgarden.digitalgarden_note_attachment where note_id = $1", row.ID,
+	); err != nil {
+		return note.Note{}, fmt.Errorf("clear note attachments: %w", err)
+	}
+	if err := insertNoteAttachments(ctx, tx, row.ID, row.AuthorUserID, n.Attachments); err != nil {
+		return note.Note{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return note.Note{}, fmt.Errorf("write note: commit: %w", err)
+	}
+
+	updated, err := row.toDomain()
+	if err != nil {
+		return note.Note{}, err
+	}
+	updated.Attachments = n.Attachments
+	return updated, nil
 }
 
 // DeleteNote removes a digitalgarden_note row outright — no soft-delete

@@ -23,6 +23,27 @@ var ErrSlugTaken = errors.New("note: slug already taken")
 // AuthorUserID.
 var ErrForbidden = errors.New("note: forbidden")
 
+// MissingAttachmentsError is returned by Publish/Update when the markdown
+// embeds local images that no uploaded attachment was supplied for (or
+// whose supplied attachment this user never uploaded). Filenames lists
+// them, in order of appearance, so the caller can say exactly what to
+// upload — the note is not published with broken images.
+type MissingAttachmentsError struct {
+	Filenames []string
+}
+
+func (e *MissingAttachmentsError) Error() string {
+	return "note: missing attachments: " + strings.Join(e.Filenames, ", ")
+}
+
+// Attachment links one local image a note embeds, by the file name its
+// markdown uses (`![[x.png]]` -> "x.png"), to the uploaded file it
+// resolves to (identified by content hash, within the author's uploads).
+type Attachment struct {
+	Filename string
+	SHA256   string
+}
+
 // Note is the business object (BO): the core entity, with no knowledge of
 // HTTP or the database. ParsedTree reuses markdown.Node directly rather
 // than a duplicate type — Node is already a plain, JSON-serializable data
@@ -44,6 +65,10 @@ type Note struct {
 	Excerpt     string
 	Tags        []string
 	PublishedAt time.Time
+	// Attachments is what each embedded local image resolved to when the
+	// note was last published or updated. Written alongside the note; not
+	// loaded on reads, since ParsedTree already carries the resolved URLs.
+	Attachments []Attachment
 }
 
 // SearchHit is one search result: a note (partially populated — a

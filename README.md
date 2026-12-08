@@ -23,6 +23,11 @@ JS/WASM libraries with no Go equivalent.
 - Headings, paragraphs, lists (ordered/unordered), bold, italic, inline
   code, links (including bare autolinks)
 - Inline (`$...$`) and block (`$$...$$`) math
+- Images: Obsidian embeds (`![[x.png]]`, `![[x.png|300]]`, resolved by
+  file name like Obsidian does) and standard `![alt](x.png)`; local files
+  resolve to their uploaded Supabase Storage URL at publish time,
+  `http(s)` images are kept as-is. Other `[[wikilinks]]` and non-image
+  embeds aren't supported yet and stay as their original text
 - Fenced code blocks, tagged with their language
 - **TikZ** diagrams (` ```tikz `): Go extracts the raw source; the
   frontend compiles it client-side via a WASM LaTeX engine
@@ -48,8 +53,12 @@ specific bugs/formats it handles.
 ## Features
 
 - Google OAuth login, backend-issued JWT sessions
-- Publish a note (title + markdown, optional slug/excerpt/tags) — v1 is
-  text-only, no attachment upload yet
+- Publish a note (title + markdown, optional slug/excerpt/tags), with the
+  local images it embeds: each image is uploaded first
+  (`POST /api/attachments`), then the publish request lists which upload
+  each embedded file name resolves to. A note embedding an image that
+  wasn't supplied is rejected with the missing file names, never
+  published with a broken image
 - Public feed (`GET /api/notes`) and single-note read (`GET
   /api/notes/:slug`), plus a raw-markdown download endpoint
 - Edit and delete your own notes (author-gated; a straight update/delete,
@@ -88,8 +97,8 @@ Nothing in this stack requires a paid tier at the project's current scale.
 | GET | `/api/notes/search` | — | Keyword search (`?q=`, `?limit=`) with matched snippets |
 | GET | `/api/notes/:slug` | — | Single note, full parsed tree |
 | GET | `/api/notes/:slug/download` | — | Raw markdown source as a file |
-| POST | `/api/notes` | required | Publish a note |
-| PUT | `/api/notes/:slug` | required, author-only | Edit a note |
+| POST | `/api/notes` | required | Publish a note; `attachments: [{filename, sha256}]` must cover every local image it embeds (else 400 with `missing`) |
+| PUT | `/api/notes/:slug` | required, author-only | Edit a note; images not re-sent in `attachments` keep what they resolved to before |
 | DELETE | `/api/notes/:slug` | required, author-only | Delete a note |
 | POST | `/api/attachments` | required | Upload one image (multipart field `file`, png/jpeg/gif/webp, ≤4MB) to Supabase Storage; returns its `sha256` and public `url` |
 

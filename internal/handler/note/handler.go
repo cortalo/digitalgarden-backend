@@ -22,8 +22,8 @@ import (
 type Service interface {
 	Get(ctx context.Context, slug string) (note.Note, error)
 	List(ctx context.Context, limit int32) ([]note.Note, error)
-	Publish(ctx context.Context, authorUserID int64, title, markdownSource, slug, excerpt string, tags []string) (note.Note, error)
-	Update(ctx context.Context, authorUserID int64, currentSlug, title, markdownSource, slugOverride, excerptOverride string, tags []string) (note.Note, error)
+	Publish(ctx context.Context, authorUserID int64, title, markdownSource, slug, excerpt string, tags []string, attachments []note.Attachment) (note.Note, error)
+	Update(ctx context.Context, authorUserID int64, currentSlug, title, markdownSource, slugOverride, excerptOverride string, tags []string, attachments []note.Attachment) (note.Note, error)
 	Delete(ctx context.Context, authorUserID int64, slug string) error
 	Search(ctx context.Context, keyword string, limit int32) ([]note.SearchHit, error)
 }
@@ -151,16 +151,34 @@ func (h *Handler) Download(c *gin.Context) {
 }
 
 type publishRequest struct {
-	Title    string   `json:"title" binding:"required"`
-	Markdown string   `json:"markdown" binding:"required"`
-	Slug     string   `json:"slug"`
-	Excerpt  string   `json:"excerpt"`
-	Tags     []string `json:"tags"`
+	Title       string              `json:"title" binding:"required"`
+	Markdown    string              `json:"markdown" binding:"required"`
+	Slug        string              `json:"slug"`
+	Excerpt     string              `json:"excerpt"`
+	Tags        []string            `json:"tags"`
+	Attachments []attachmentRequest `json:"attachments"`
 }
 
-// Publish handles POST /api/notes, behind authhandler.RequireAuth. v1
-// scope is text-only — no attachment upload yet (see CLAUDE.md's Upload
-// scope and the note service's own doc comment).
+// attachmentRequest says which uploaded file (by the sha256 that
+// POST /api/attachments returned) a local image the markdown embeds
+// resolves to, by its file name (`![[x.png]]` -> "x.png").
+type attachmentRequest struct {
+	Filename string `json:"filename" binding:"required"`
+	SHA256   string `json:"sha256" binding:"required"`
+}
+
+func (r publishRequest) attachments() []note.Attachment {
+	result := make([]note.Attachment, len(r.Attachments))
+	for i, a := range r.Attachments {
+		result[i] = note.Attachment{Filename: a.Filename, SHA256: a.SHA256}
+	}
+	return result
+}
+
+// Publish handles POST /api/notes, behind authhandler.RequireAuth. Every
+// local image the markdown embeds must be listed in attachments, having
+// been uploaded first via POST /api/attachments; if any isn't, nothing is
+// published and the 400 response's "missing" field names them.
 func (h *Handler) Publish(c *gin.Context) {
 	userID, ok := authhandler.UserID(c)
 	if !ok {
@@ -176,9 +194,9 @@ func (h *Handler) Publish(c *gin.Context) {
 		return
 	}
 
-	n, err := h.svc.Publish(c.Request.Context(), userID, req.Title, req.Markdown, req.Slug, req.Excerpt, req.Tags)
+	n, err := h.svc.Publish(c.Request.Context(), userID, req.Title, req.Markdown, req.Slug, req.Excerpt, req.Tags, req.attachments())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
@@ -202,7 +220,7 @@ func (h *Handler) Update(c *gin.Context) {
 		return
 	}
 
-	n, err := h.svc.Update(c.Request.Context(), userID, c.Param("slug"), req.Title, req.Markdown, req.Slug, req.Excerpt, req.Tags)
+	n, err := h.svc.Update(c.Request.Context(), userID, c.Param("slug"), req.Title, req.Markdown, req.Slug, req.Excerpt, req.Tags, req.attachments())
 	if err != nil {
 		respondError(c, err)
 		return
@@ -300,7 +318,10 @@ func parseLimit(c *gin.Context) (int32, error) {
 }
 
 func respondError(c *gin.Context, err error) {
+	var missing *note.MissingAttachmentsError
 	switch {
+	case errors.As(err, &missing):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "missing": missing.Filenames})
 	case errors.Is(err, note.ErrNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 	case errors.Is(err, note.ErrForbidden):

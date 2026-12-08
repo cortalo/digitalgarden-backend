@@ -20,12 +20,21 @@ type Storage interface {
 	PublicURL(path string) string
 }
 
-type Service struct {
-	storage Storage
+// Repository is the port this service needs from persistence: a record of
+// which files each user has uploaded. infra/postgres.Store satisfies it
+// implicitly.
+type Repository interface {
+	SaveAttachment(ctx context.Context, a attachment.Attachment) error
+	FindAttachments(ctx context.Context, userID int64, sha256s []string) ([]attachment.Attachment, error)
 }
 
-func NewService(storage Storage) *Service {
-	return &Service{storage: storage}
+type Service struct {
+	storage Storage
+	repo    Repository
+}
+
+func NewService(storage Storage, repo Repository) *Service {
+	return &Service{storage: storage, repo: repo}
 }
 
 // Upload validates data and stores it under a content-addressed path in
@@ -53,15 +62,42 @@ func (s *Service) Upload(ctx context.Context, userID int64, data []byte) (attach
 	hash := hex.EncodeToString(sum[:])
 	path := attachment.ObjectPath(userID, hash, ext)
 
-	if err := s.storage.Put(ctx, path, contentType, data); err != nil {
-		return attachment.Attachment{}, err
-	}
-
-	return attachment.Attachment{
+	a := attachment.Attachment{
+		UserID:      userID,
 		SHA256:      hash,
 		ContentType: contentType,
 		Size:        int64(len(data)),
 		Path:        path,
 		URL:         s.storage.PublicURL(path),
-	}, nil
+	}
+
+	// Stored first, recorded second: a recorded attachment is one whose
+	// object is known to exist, which is what publish relies on. A failure
+	// in between leaves an unrecorded object, harmless — re-uploading the
+	// same file overwrites it and records it.
+	if err := s.storage.Put(ctx, path, contentType, data); err != nil {
+		return attachment.Attachment{}, err
+	}
+	if err := s.repo.SaveAttachment(ctx, a); err != nil {
+		return attachment.Attachment{}, err
+	}
+
+	return a, nil
+}
+
+// Find returns userID's uploaded attachments among sha256s, keyed by hash,
+// with their public URLs filled in. A hash this user never uploaded is
+// absent from the map.
+func (s *Service) Find(ctx context.Context, userID int64, sha256s []string) (map[string]attachment.Attachment, error) {
+	found, err := s.repo.FindAttachments(ctx, userID, sha256s)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make(map[string]attachment.Attachment, len(found))
+	for _, a := range found {
+		a.URL = s.storage.PublicURL(a.Path)
+		result[a.SHA256] = a
+	}
+	return result, nil
 }

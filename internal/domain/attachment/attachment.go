@@ -48,6 +48,7 @@ func ExtensionFor(contentType string) (string, bool) {
 // re-upload (e.g. republishing an edited note whose images didn't change)
 // is idempotent rather than a duplicate.
 type Attachment struct {
+	UserID      int64
 	SHA256      string // hex-encoded
 	ContentType string
 	Size        int64

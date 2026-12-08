@@ -59,8 +59,13 @@ func main() {
 	authHandler := authhandler.NewHandler(authService)
 	r.POST("/api/auth/google", authHandler.Login)
 
+	storage := supabasestorage.New(cfg.SupabaseURL, cfg.SupabaseServiceKey)
+	attachmentService := attachmentservice.NewService(storage, db)
+	attachmentHandler := attachmenthandler.NewHandler(attachmentService)
+	r.POST("/api/attachments", authhandler.RequireAuth(tokenIssuer), attachmentHandler.Upload)
+
 	searchIndex := elasticsearch.New(cfg.BonsaiURL, cfg.BonsaiAccessKey, cfg.BonsaiAccessSecret)
-	noteService := noteservice.NewService(db, userService, searchIndex, searchIndex.IndexNote, searchIndex.DeleteNote)
+	noteService := noteservice.NewService(db, userService, attachmentService, searchIndex, searchIndex.IndexNote, searchIndex.DeleteNote)
 	noteHandler := notehandler.NewHandler(noteService)
 	r.GET("/api/notes", noteHandler.List)
 	r.GET("/api/notes/search", noteHandler.Search)
@@ -69,10 +74,6 @@ func main() {
 	r.POST("/api/notes", authhandler.RequireAuth(tokenIssuer), noteHandler.Publish)
 	r.PUT("/api/notes/:slug", authhandler.RequireAuth(tokenIssuer), noteHandler.Update)
 	r.DELETE("/api/notes/:slug", authhandler.RequireAuth(tokenIssuer), noteHandler.Delete)
-
-	storage := supabasestorage.New(cfg.SupabaseURL, cfg.SupabaseServiceKey)
-	attachmentHandler := attachmenthandler.NewHandler(attachmentservice.NewService(storage))
-	r.POST("/api/attachments", authhandler.RequireAuth(tokenIssuer), attachmentHandler.Upload)
 
 	// Vercel's Go runtime assigns a port dynamically and proxies to it via
 	// the PORT env var — a hardcoded ":8080" is unreachable in that
