@@ -115,6 +115,11 @@ func ExcerptFrom(tree markdown.Node) string {
 }
 
 func collectText(n markdown.Node, sb *strings.Builder) {
+	// A one-line preview has no line breaks; the words either side of one
+	// still need separating.
+	if n.Type == "lineBreak" {
+		sb.WriteString(" ")
+	}
 	if n.Text != "" {
 		sb.WriteString(n.Text)
 	}

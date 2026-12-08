@@ -329,6 +329,17 @@ func convertChildren(n ast.Node, source []byte) []Node {
 	var children []Node
 	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 		children = append(children, convert(c, source))
+		// goldmark doesn't give a line break inside a paragraph its own
+		// node: it's a flag on the text node the line ends with, and the
+		// newline itself isn't in that node's text. Reading only the text
+		// glued the last word of one line to the first word of the next
+		// ("a\ndifferent" -> "adifferent"). It becomes its own node, which
+		// the frontend renders as a line break — the same as Obsidian, whose
+		// default (strict line breaks off) shows every single newline as
+		// one, so a published note keeps the lines it had in the editor.
+		if t, ok := c.(*ast.Text); ok && (t.SoftLineBreak() || t.HardLineBreak()) {
+			children = append(children, Node{Type: "lineBreak"})
+		}
 	}
 	return children
 }

@@ -78,3 +78,11 @@ func TestExcerptFrom_Truncates(t *testing.T) {
 		t.Errorf("ExcerptFrom() = %q, want it to end with an ellipsis", got)
 	}
 }
+
+func TestExcerptFrom_LineBreakBecomesSpace(t *testing.T) {
+	tree := markdown.Parse([]byte("first line\nsecond line\n"))
+
+	if got, want := note.ExcerptFrom(tree), "first line second line"; got != want {
+		t.Errorf("ExcerptFrom = %q, want %q", got, want)
+	}
+}

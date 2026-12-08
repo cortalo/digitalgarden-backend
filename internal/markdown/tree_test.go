@@ -431,3 +431,25 @@ func TestParse_CalloutTitleOnly(t *testing.T) {
 	require.NoError(t, err)
 	t.Logf("parsed tree:\n%s", out)
 }
+
+// A newline inside a paragraph must survive as its own node: goldmark
+// only flags it on the preceding text node, and dropping that flag glued
+// "a" and "different" together into "adifferent" on the published page.
+func TestParse_LineBreaksInsideParagraph(t *testing.T) {
+	got := Parse([]byte("embeds a test image a\ndifferent way, **bold\nacross** lines,  \nhard break.\n"))
+
+	require.Len(t, got.Children, 1)
+	assert.Equal(t, []Node{
+		{Type: "text", Text: "embeds a test image a"},
+		{Type: "lineBreak"},
+		{Type: "text", Text: "different way, "},
+		{Type: "bold", Children: []Node{
+			{Type: "text", Text: "bold"},
+			{Type: "lineBreak"},
+			{Type: "text", Text: "across"},
+		}},
+		{Type: "text", Text: " lines,"},
+		{Type: "lineBreak"},
+		{Type: "text", Text: "hard break."},
+	}, got.Children[0].Children)
+}
