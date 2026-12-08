@@ -10,12 +10,15 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/Cortalo/digitalgarden-backend/internal/config"
+	attachmenthandler "github.com/Cortalo/digitalgarden-backend/internal/handler/attachment"
 	authhandler "github.com/Cortalo/digitalgarden-backend/internal/handler/auth"
 	notehandler "github.com/Cortalo/digitalgarden-backend/internal/handler/note"
 	"github.com/Cortalo/digitalgarden-backend/internal/infra/authtoken"
 	"github.com/Cortalo/digitalgarden-backend/internal/infra/elasticsearch"
 	"github.com/Cortalo/digitalgarden-backend/internal/infra/googleauth"
 	"github.com/Cortalo/digitalgarden-backend/internal/infra/postgres"
+	"github.com/Cortalo/digitalgarden-backend/internal/infra/supabasestorage"
+	attachmentservice "github.com/Cortalo/digitalgarden-backend/internal/service/attachment"
 	authservice "github.com/Cortalo/digitalgarden-backend/internal/service/auth"
 	noteservice "github.com/Cortalo/digitalgarden-backend/internal/service/note"
 	userservice "github.com/Cortalo/digitalgarden-backend/internal/service/user"
@@ -66,6 +69,10 @@ func main() {
 	r.POST("/api/notes", authhandler.RequireAuth(tokenIssuer), noteHandler.Publish)
 	r.PUT("/api/notes/:slug", authhandler.RequireAuth(tokenIssuer), noteHandler.Update)
 	r.DELETE("/api/notes/:slug", authhandler.RequireAuth(tokenIssuer), noteHandler.Delete)
+
+	storage := supabasestorage.New(cfg.SupabaseURL, cfg.SupabaseServiceKey)
+	attachmentHandler := attachmenthandler.NewHandler(attachmentservice.NewService(storage))
+	r.POST("/api/attachments", authhandler.RequireAuth(tokenIssuer), attachmentHandler.Upload)
 
 	// Vercel's Go runtime assigns a port dynamically and proxies to it via
 	// the PORT env var — a hardcoded ":8080" is unreachable in that

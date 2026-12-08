@@ -14,6 +14,8 @@ type Config struct {
 	BonsaiURL          string
 	BonsaiAccessKey    string
 	BonsaiAccessSecret string
+	SupabaseURL        string
+	SupabaseServiceKey string
 }
 
 func Load() (Config, error) {
@@ -47,6 +49,16 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("BONSAI_ACCESS_SECRET is required")
 	}
 
+	supabaseURL := os.Getenv("SUPABASE_URL")
+	if supabaseURL == "" {
+		return Config{}, fmt.Errorf("SUPABASE_URL is required")
+	}
+
+	supabaseServiceKey := os.Getenv("SUPABASE_SERVICE_KEY")
+	if supabaseServiceKey == "" {
+		return Config{}, fmt.Errorf("SUPABASE_SERVICE_KEY is required")
+	}
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -66,5 +78,7 @@ func Load() (Config, error) {
 		BonsaiURL:          bonsaiURL,
 		BonsaiAccessKey:    bonsaiAccessKey,
 		BonsaiAccessSecret: bonsaiAccessSecret,
+		SupabaseURL:        supabaseURL,
+		SupabaseServiceKey: supabaseServiceKey,
 	}, nil
 }

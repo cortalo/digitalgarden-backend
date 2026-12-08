@@ -91,6 +91,7 @@ Nothing in this stack requires a paid tier at the project's current scale.
 | POST | `/api/notes` | required | Publish a note |
 | PUT | `/api/notes/:slug` | required, author-only | Edit a note |
 | DELETE | `/api/notes/:slug` | required, author-only | Delete a note |
+| POST | `/api/attachments` | required | Upload one image (multipart field `file`, png/jpeg/gif/webp, ≤4MB) to Supabase Storage; returns its `sha256` and public `url` |
 
 ## Local development
 
