@@ -47,6 +47,7 @@ type Node struct {
 	Src      string `json:"src,omitempty"`
 	Alt      string `json:"alt,omitempty"`
 	Width    int    `json:"width,omitempty"`
+	ID       string `json:"id,omitempty"` // heading only, see assignHeadingIDs
 	Children []Node `json:"children,omitempty"`
 
 	// imageRef and imageRaw exist only between convert and resolveImages,
@@ -77,6 +78,7 @@ func Parse(source []byte) Node {
 func ParseWithImages(source []byte, images map[string]string) Node {
 	tree := build(source)
 	resolveImages(&tree, images)
+	assignHeadingIDs(&tree)
 	return tree
 }
 
